@@ -1,0 +1,5 @@
+# Orca workspace hooks, picked up by Orca automatically.
+# Applies to every new Orca workspace created from this repo.
+scripts:
+  # Trust the repo's mise config so tools resolve without a manual prompt.
+  setup: mise trust -a -y
