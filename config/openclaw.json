@@ -1,0 +1,25 @@
+{
+  "gateway": {
+    "mode": "local",
+    "port": 18789,
+    "bind": "lan",
+    "auth": {
+      "mode": "token",
+      "token": "${OPENCLAW_GATEWAY_TOKEN}"
+    },
+    "controlUi": {
+      "allowedOrigins": [
+        "${OPENCLAW_GATEWAY_ORIGIN}",
+        "${OPENCLAW_GATEWAY_ORIGIN_LOCALHOST}"
+      ]
+    }
+  },
+  "agents": {
+    "defaults": {
+      "workspace": "/work/workspace"
+    }
+  },
+  "plugins": {
+    "enabled": true
+  }
+}

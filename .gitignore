@@ -1,0 +1,24 @@
+# Repo-local OpenClaw runtime state, credentials, and generated files
+/.dev/
+
+# OpenClaw's generated config recovery snapshot
+/config/openclaw.json.last-good
+
+# Local secrets/config overrides
+.env
+.env.*
+!.env.example
+.envrc
+
+# Node dependencies and generated plugin/build output
+**/node_modules/
+**/dist/
+**/coverage/
+**/.cache/
+**/.npm/
+**/.pnpm-store/
+
+# Local logs and packed plugin artifacts
+*.log
+*.tgz
+.DS_Store
