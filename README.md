@@ -1,33 +1,42 @@
 # my-openclaw
 
-Repo-local OpenClaw plugin/extension development with a rootless Podman gateway. The checked-in config and plugin sources live here; OpenClaw state, generated files, and credentials stay under ignored `.dev/`.
+Repo-local OpenClaw plugin/extension development with rootless Podman. The checked-in config and plugin sources live here; OpenClaw state, Forgejo repositories, generated files, and credentials stay under ignored `.dev/`.
 
 ## Requirements
 
 - Rootless Podman
 - GNU Make
-- OpenSSL (used once to generate a local gateway token)
+- OpenSSL (used once to generate local credentials)
 
-The runtime uses the pinned official image `ghcr.io/openclaw/openclaw:2026.12.5`. `OPENCLAW_VERSION` in the `Makefile` is the container/plugin SDK pin; keep it aligned with the OpenClaw pin in `mise.toml` when upgrading.
+The runtime uses the pinned official images `ghcr.io/openclaw/openclaw:2026.12.5` and `codeberg.org/forgejo/forgejo:17.0.4-rootless`. `OPENCLAW_VERSION` and `FORGEJO_VERSION` in the `Makefile` are the image pins; keep the OpenClaw version aligned with the pin in `mise.toml` when upgrading.
 
-## Start the gateway
+## Start the development services
 
 ```sh
 make dev
-make logs
 ```
 
-Open the Control UI at <http://127.0.0.1:18789/> and use the token printed by `make dev`. The token and any provider/channel credentials go in ignored `.dev/dev.env`; add environment-variable lines there as needed. After changing the env file, restart with `make stop && make dev`.
+`make dev` ensures both services are running and leaves any already-running service alone. You can start either service independently with `make dev-openclaw` or `make dev-forgejo`; each target keeps the other service running or stopped as it was.
 
-The gateway listens inside the container and Podman publishes it only on host loopback. To use another host port, run `make dev HOST_PORT=18790`; the allowed Control UI origins are generated to match that port.
+- OpenClaw Control UI: <http://127.0.0.1:18789/>. The gateway token is printed by `make dev-openclaw` and stored in ignored `.dev/dev.env`.
+- Forgejo UI/API: <http://127.0.0.1:3000/>. Log in as `forgejo-admin`; its generated password is printed by `make dev-forgejo` and stored in ignored `.dev/forgejo.env`.
+
+After changing `.dev/dev.env`, restart OpenClaw with `make stop-openclaw && make dev-openclaw`. If you change the Forgejo env file or image version, use `make stop-forgejo && make dev-forgejo`. To change the OpenClaw host port, remove the pod first with `make stop`, then run `make dev HOST_PORT=18790`; state and credentials remain in `.dev/`.
+
+Both services run in a rootless Podman pod that shares their network namespace. The host ports are published only on `127.0.0.1`; inside either container, Forgejo is at `http://127.0.0.1:3000/` and the gateway is at `http://127.0.0.1:18789/`. Forgejo clone links therefore work from both the host and gateway container. Forgejo uses SQLite, allows no public sign-ups, disables SSH, and starts with no sample repositories. It is intended for local integration tests, not durable repository hosting. No webhook is configured; a future plugin can provide a receiver endpoint for manually configured Forgejo callbacks.
 
 Useful commands:
 
 ```sh
-make status
+make status                 # OpenClaw health
+make status-forgejo         # Forgejo container status
+make logs                   # Follow OpenClaw logs
+make logs-forgejo           # Follow Forgejo logs
 make cli ARGS='plugins list'
 make shell
-make stop
+make stop-openclaw          # Stop only OpenClaw
+make stop-forgejo           # Stop only Forgejo
+make stop                   # Stop both and remove the pod
 ```
 
 ## Create and test a plugin
@@ -50,11 +59,11 @@ make reload ID=hello-tools
 
 Review a plugin before enabling it. If it requests capabilities, OpenClaw may require explicit acceptance. You can inspect and accept those with `make cli ARGS='plugins inspect hello-tools'` and `make cli ARGS='plugins enable --accept-capabilities hello-tools'`.
 
-All configuration changes are made in the committed `config/openclaw.json`. Review and commit intentional changes. `make reset` removes only the ignored runtime state/cache directories after confirmation; it preserves `.dev/dev.env` and its secrets.
+All configuration changes are made in the committed `config/openclaw.json`. Review and commit intentional changes. `make reset` removes both services' ignored state after confirmation; use `make reset-openclaw` or `make reset-forgejo` to reset just one service. All reset targets preserve `.dev/dev.env` and `.dev/forgejo.env`, including the local gateway token and Forgejo admin password.
 
 ## Isolation notes
 
 - `OPENCLAW_CONFIG_PATH`, `OPENCLAW_STATE_DIR`, `OPENCLAW_WORKSPACE_DIR`, and `HOME` are set explicitly inside the container; OpenClaw does not use the host's `~/.openclaw`.
-- Only `config/`, `workspace/`, and `.dev/` are mounted into the container. The container runs as the current host UID using Podman's rootless `keep-id` mapping. Shared SELinux labels allow short-lived build/CLI containers to use the same mounts while the gateway is running.
+- Only `config/`, `workspace/`, and `.dev/` are mounted into the OpenClaw container. The Podman pod maps the current host user to container UID/GID 1000, shared by both rootless service images. Shared SELinux labels allow short-lived build/CLI containers to use the same mounts while the gateway is running.
 - Do not put secrets in `config/openclaw.json` or commit `.dev/dev.env`. The gateway token is generated locally on first initialization. OpenClaw's `config/openclaw.json.bak*` recovery copies are ignored; review and commit intentional changes to `config/openclaw.json` itself.
-- Rootless containers are not a complete security boundary for code that can read/write mounted workspace and state or access the network. Use test credentials and avoid mounting unrelated host files.
+- Rootless containers are not a complete security boundary for code that can read/write mounted workspace and state or access the network. Use test credentials and avoid mounting unrelated host files. Forgejo data is disposable and stored under ignored `.dev/forgejo/`.
