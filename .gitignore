@@ -1,8 +1,19 @@
 # Repo-local OpenClaw runtime state, credentials, and generated files
 /.dev/
 
-# OpenClaw's generated config recovery snapshot
+# OpenClaw-generated config recovery backups; commit only openclaw.json
 /config/openclaw.json.last-good
+/config/openclaw.json.bak*
+
+# OpenClaw-generated agent context and memory. Force-add reviewed files only
+# when they are intentionally part of the reproducible test workspace.
+/workspace/AGENTS.md
+/workspace/BOOTSTRAP.md
+/workspace/DREAMS.md
+/workspace/IDENTITY.md
+/workspace/SOUL.md
+/workspace/USER.md
+/workspace/memory/
 
 # Local secrets/config overrides
 .env

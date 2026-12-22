@@ -32,7 +32,7 @@ make stop
 
 ## Create and test a plugin
 
-The OpenClaw workspace is `workspace/`. Workspace plugins are auto-discovered from `workspace/.openclaw/extensions/`.
+The OpenClaw workspace is `workspace/`. Workspace plugins are auto-discovered from `workspace/.openclaw/extensions/`. OpenClaw-generated prompt/persona files and `workspace/memory/` are ignored by default because they may contain personal or session-derived content; force-add only reviewed files that should be reproducible project inputs.
 
 ```sh
 make plugin-new ID=hello-tools NAME='Hello Tools' TYPE=tool
@@ -56,5 +56,5 @@ All configuration changes are made in the committed `config/openclaw.json`. Revi
 
 - `OPENCLAW_CONFIG_PATH`, `OPENCLAW_STATE_DIR`, `OPENCLAW_WORKSPACE_DIR`, and `HOME` are set explicitly inside the container; OpenClaw does not use the host's `~/.openclaw`.
 - Only `config/`, `workspace/`, and `.dev/` are mounted into the container. The container runs as the current host UID using Podman's rootless `keep-id` mapping. Shared SELinux labels allow short-lived build/CLI containers to use the same mounts while the gateway is running.
-- Do not put secrets in `config/openclaw.json` or commit `.dev/dev.env`. The gateway token is generated locally on first initialization.
+- Do not put secrets in `config/openclaw.json` or commit `.dev/dev.env`. The gateway token is generated locally on first initialization. OpenClaw's `config/openclaw.json.bak*` recovery copies are ignored; review and commit intentional changes to `config/openclaw.json` itself.
 - Rootless containers are not a complete security boundary for code that can read/write mounted workspace and state or access the network. Use test credentials and avoid mounting unrelated host files.
