@@ -141,7 +141,7 @@ dev-forgejo: init forgejo-image pod-ready
 	    if podman exec "$(FORGEJO_CONTAINER_NAME)" forgejo admin user create --username forgejo-admin --password "$$(awk -F= '$$1 == "FORGEJO_ADMIN_PASSWORD" { print $$2 }' .dev/forgejo.env)" --email forgejo-admin@localhost --admin --must-change-password=false >/dev/null 2>&1; then \
 	      touch .dev/forgejo/.admin-created; break; \
 	    fi; \
-	    [[ "$$attempt" -lt 30 ]] || { echo 'Could not create the Forgejo admin account; inspect `make logs-forgejo`.' >&2; exit 1; }; \
+	    [[ "$$attempt" -lt 30 ]] || { echo 'Could not create the Forgejo admin account; :/:inspect `make logs-forgejo`.' >&2; exit 1; }; \
 	    sleep 1; \
 	  done; \
 	fi

@@ -1,3 +1,5 @@
 [tools]
+go = "1.27.5"
+"go:gitea.dev/tea" = "0.16.0"
 node = "26.14.0"
 "npm:openclaw" = "2026.12.5"
