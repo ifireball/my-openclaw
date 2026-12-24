@@ -17,7 +17,7 @@ The runtime uses the pinned official images `ghcr.io/openclaw/openclaw:2026.12.5
 make dev
 ```
 
-`make dev` starts Forgejo first, idempotently ensures its `openclaw` service account and PAT, then starts the Gateway with the Forgejo MCP server configured. Existing services are left running when their configuration is already current. You can still start either service independently with `make dev-openclaw` or `make dev-forgejo`; a fresh Forgejo MCP bootstrap is performed by `make dev`.
+`make dev` starts Forgejo first, idempotently ensures its `openclaw` service account and PAT, then starts the Gateway with the Forgejo MCP server configured. Healthy services are left running; stale or unreachable Podman containers are automatically recreated, with prior logs archived and `.dev` state preserved. You can still start either service independently with `make dev-openclaw` or `make dev-forgejo`; a fresh Forgejo MCP bootstrap is performed by `make dev`.
 
 - OpenClaw Control UI: <http://127.0.0.1:18789/>. The gateway token is printed by `make dev-openclaw` and stored in ignored `.dev/dev.env`.
 - Forgejo UI/API: <http://127.0.0.1:3000/>. Log in as `forgejo-admin`; its generated password is printed by `make dev-forgejo` and stored in ignored `.dev/forgejo.env`.
@@ -34,6 +34,7 @@ Useful commands:
 ```sh
 make status                 # OpenClaw health
 make status-forgejo         # Forgejo container status
+make doctor                 # Check Podman records, host PIDs, OCI exec, and HTTP readiness
 make mcp-check              # Probe Forgejo MCP tool discovery/connectivity
 make logs                   # Follow OpenClaw logs
 make logs-forgejo           # Follow Forgejo logs
@@ -41,8 +42,10 @@ make cli ARGS='plugins list'
 make shell
 make stop-openclaw          # Stop only OpenClaw
 make stop-forgejo           # Stop only Forgejo
-make stop                   # Stop both and remove the pod
+make stop                   # Stop both and remove the pod (keeps .dev data)
 ```
+
+If Podman reports a container as running but its process or port is unavailable, `make dev` detects the stale state, archives container stdout/stderr under `.dev/recovery-logs/`, and recreates the containers and pod without deleting `.dev/state`, `.dev/forgejo`, sessions, repositories, or credentials. Use `make doctor` to inspect runtime state without changing it.
 
 ## Create and test a plugin
 

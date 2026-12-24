@@ -39,12 +39,12 @@ PODMAN_USER = --user 1000:1000
 PODMAN_USERNS = --userns=keep-id:uid=1000,gid=1000
 PODMAN_CLI_USER = $(PODMAN_USERNS) $(PODMAN_USER)
 
-.PHONY: help init image forgejo-image forgejo-mcp-install forgejo-mcp-bootstrap ensure-pod pod-ready dev dev-openclaw dev-forgejo stop stop-openclaw stop-forgejo logs logs-forgejo status status-forgejo mcp-check cli shell plugin-new plugin-deps plugin-check enable reload reset reset-openclaw reset-forgejo
+.PHONY: help init image forgejo-image forgejo-mcp-install forgejo-mcp-bootstrap ensure-pod pod-ready dev dev-openclaw dev-forgejo stop stop-openclaw stop-forgejo logs logs-forgejo status status-forgejo doctor recover-stale mcp-check cli shell plugin-new plugin-deps plugin-check enable reload reset reset-openclaw reset-forgejo
 
 help:
 	@printf '%s\n' \
 	  'make init                         Create repo-local runtime dirs and credentials' \
-	  'make dev                          Ensure Forgejo, its OpenClaw account/PAT, and OpenClaw are ready' \
+	  'make dev                          Ensure services are ready; recover stale Podman state' \
 	  'make dev-openclaw                 Ensure only the OpenClaw gateway is running' \
 	  'make dev-forgejo                  Ensure only Forgejo is running' \
 	  'make logs                         Follow OpenClaw logs (Ctrl-C to stop following)' \
@@ -54,6 +54,7 @@ help:
 	  'make stop-forgejo                 Stop/remove only the Forgejo container' \
 	  'make status                       Show OpenClaw health' \
 	  'make status-forgejo               Show Forgejo container status' \
+	  'make doctor                       Diagnose pod/container/process/HTTP readiness' \
 	  'make mcp-check                    Probe the Forgejo MCP connection' \
 	  'make cli ARGS="plugins list"       Run an OpenClaw CLI command in the container' \
 	  'make shell                        Open a shell in the running container' \
@@ -97,10 +98,16 @@ ensure-pod:
 	  podman pod create --name "$(POD_NAME)" --userns=keep-id:uid=1000,gid=1000 --publish "127.0.0.1:$(HOST_PORT):18789" --publish "127.0.0.1:3000:3000"; \
 	fi
 
-pod-ready: ensure-pod
+pod-ready:
+	@$(MAKE) --no-print-directory recover-stale
+	@$(MAKE) --no-print-directory ensure-pod
 	@infra_id="$$(podman pod inspect --format '{{.InfraContainerID}}' "$(POD_NAME)")"; \
-	if [[ "$$(podman container inspect --format '{{.State.Running}}' "$$infra_id")" != true ]]; then \
+	infra_running="$$(podman container inspect --format '{{.State.Running}}' "$$infra_id")"; \
+	infra_pid="$$(podman container inspect --format '{{.State.Pid}}' "$$infra_id")"; \
+	if [[ "$$infra_running" != true ]]; then \
 	  podman start "$$infra_id" >/dev/null; \
+	elif [[ ! -d "/proc/$$infra_pid" ]]; then \
+	  echo 'Pod infra still has stale state after startup recovery; run `make doctor` and inspect Podman logs.' >&2; exit 1; \
 	fi
 
 # Bootstrap Forgejo first so the Gateway receives a valid MCP credential at creation.
@@ -120,7 +127,16 @@ dev-openclaw: init image pod-ready forgejo-mcp-install
 	    "$(OPENCLAW_IMAGE)" openclaw gateway run --bind lan --port 18789; \
 	elif [[ "$$(podman container inspect --format '{{.State.Running}}' "$(CONTAINER_NAME)")" != true ]]; then \
 	  podman start "$(CONTAINER_NAME)"; \
+	elif ! podman exec "$(CONTAINER_NAME)" true; then \
+	  echo 'OpenClaw is still unreachable after automatic recovery. Inspect `make doctor` and `make logs`.' >&2; exit 1; \
 	else echo 'OpenClaw is already running.'; fi
+	@echo 'Waiting for the OpenClaw HTTP listener...'; \
+	ready=0; \
+	for attempt in {1..30}; do \
+	  if curl -sS --max-time 2 -o /dev/null "http://127.0.0.1:$(HOST_PORT)/" 2>/dev/null; then ready=1; break; fi; \
+	  sleep 1; \
+	done; \
+	if [[ "$$ready" != 1 ]]; then echo 'OpenClaw did not become reachable at http://127.0.0.1:$(HOST_PORT)/; inspect `make logs`.' >&2; exit 1; fi
 	@printf 'Control UI: http://127.0.0.1:%s/\n' '$(HOST_PORT)'
 	@printf 'Token:      %s\n' "$$(awk -F= '$$1 == "OPENCLAW_GATEWAY_TOKEN" { print $$2 }' .dev/dev.env)"
 
@@ -142,29 +158,102 @@ dev-forgejo: init forgejo-image pod-ready
 	    "$(FORGEJO_IMAGE)"; \
 	elif [[ "$$(podman container inspect --format '{{.State.Running}}' "$(FORGEJO_CONTAINER_NAME)")" != true ]]; then \
 	  podman start "$(FORGEJO_CONTAINER_NAME)"; \
+	elif ! podman exec "$(FORGEJO_CONTAINER_NAME)" true; then \
+	  echo 'Forgejo is still unreachable after automatic recovery. Inspect `make doctor` and `make logs-forgejo`.' >&2; exit 1; \
 	else echo 'Forgejo is already running.'; fi
-	@echo 'Ensuring the local Forgejo admin account exists...'; \
+	@echo 'Waiting for the Forgejo API...'; \
+	ready=0; \
 	for attempt in {1..30}; do \
-	  if podman exec "$(FORGEJO_CONTAINER_NAME)" forgejo admin user list 2>/dev/null | awk 'NR > 1 && $$2 == "forgejo-admin" { found = 1 } END { exit !found }'; then \
-	    touch .dev/forgejo/.admin-created; break; \
-	  fi; \
-	  if podman exec "$(FORGEJO_CONTAINER_NAME)" forgejo admin user create --username forgejo-admin --password "$$(awk -F= '$$1 == "FORGEJO_ADMIN_PASSWORD" { print $$2 }' .dev/forgejo.env)" --email forgejo-admin@localhost --admin --must-change-password=false >/dev/null 2>&1; then \
-	    touch .dev/forgejo/.admin-created; break; \
-	  fi; \
-	  [[ "$$attempt" -lt 30 ]] || { echo 'Could not create the Forgejo admin account; :/:inspect `make logs-forgejo`.' >&2; exit 1; }; \
+	  if curl -fsS --max-time 2 http://127.0.0.1:3000/api/v1/version >/dev/null 2>&1; then ready=1; break; fi; \
 	  sleep 1; \
-	done
+	done; \
+	if [[ "$$ready" != 1 ]]; then echo 'Forgejo API did not become reachable at http://127.0.0.1:3000/api/v1/version; inspect `make logs-forgejo`.' >&2; exit 1; fi
+	@echo 'Ensuring the local Forgejo admin account exists...'; \
+	if ! users="$$(podman exec "$(FORGEJO_CONTAINER_NAME)" forgejo admin user list)"; then \
+	  echo 'Could not list Forgejo users. The Forgejo CLI failed; inspect `make logs-forgejo`.' >&2; exit 1; \
+	fi; \
+	if printf '%s\n' "$$users" | awk 'NR > 1 && $$2 == "forgejo-admin" { found = 1 } END { exit !found }'; then \
+	  echo 'Forgejo admin account already exists.'; \
+	else \
+	  podman exec "$(FORGEJO_CONTAINER_NAME)" forgejo admin user create --username forgejo-admin --password "$$(awk -F= '$$1 == "FORGEJO_ADMIN_PASSWORD" { print $$2 }' .dev/forgejo.env)" --email forgejo-admin@localhost --admin --must-change-password=false || { echo 'Forgejo admin account creation failed; see the error above and inspect `make logs-forgejo`.' >&2; exit 1; }; \
+	fi; \
+	touch .dev/forgejo/.admin-created
 	@printf 'Forgejo:     http://127.0.0.1:3000/\n'
 	@printf 'Admin user:  forgejo-admin\nPassword:    %s\n' "$$(awk -F= '$$1 == "FORGEJO_ADMIN_PASSWORD" { print $$2 }' .dev/forgejo.env)"
 
 stop-openclaw:
-	@podman rm --force "$(CONTAINER_NAME)" >/dev/null 2>&1 || true
+	@if podman container exists "$(CONTAINER_NAME)"; then podman rm --force "$(CONTAINER_NAME)"; fi
 
 stop-forgejo:
-	@podman rm --force "$(FORGEJO_CONTAINER_NAME)" >/dev/null 2>&1 || true
+	@if podman container exists "$(FORGEJO_CONTAINER_NAME)"; then podman rm --force "$(FORGEJO_CONTAINER_NAME)"; fi
 
 stop: stop-openclaw stop-forgejo
-	@podman pod rm --force "$(POD_NAME)" >/dev/null 2>&1 || true
+	@if podman pod exists "$(POD_NAME)"; then podman pod rm --force "$(POD_NAME)"; fi
+
+# Automatically recreate stale Podman records; state is bind-mounted under .dev and preserved.
+recover-stale:
+	@set -euo pipefail; stale=0; \
+	if podman pod exists "$(POD_NAME)"; then \
+	  infra_id="$$(podman pod inspect --format '{{.InfraContainerID}}' "$(POD_NAME)")"; \
+	  infra_running="$$(podman container inspect --format '{{.State.Running}}' "$$infra_id")"; \
+	  infra_pid="$$(podman container inspect --format '{{.State.Pid}}' "$$infra_id")"; \
+	  if [[ "$$infra_running" == true && ! -d "/proc/$$infra_pid" ]]; then stale=1; fi; \
+	fi; \
+	for container in "$(CONTAINER_NAME)" "$(FORGEJO_CONTAINER_NAME)"; do \
+	  if podman container exists "$$container"; then \
+	    state="$$(podman inspect --format '{{.State.Status}}' "$$container")"; \
+	    pid="$$(podman inspect --format '{{.State.Pid}}' "$$container")"; \
+	    if [[ "$$state" == running ]]; then \
+	      ready=0; \
+	      if [[ -d "/proc/$$pid" ]] && podman exec "$$container" true >/dev/null 2>&1; then \
+	        for attempt in {1..5}; do \
+	          if [[ "$$container" == "$(CONTAINER_NAME)" ]]; then \
+	            if curl -sS --max-time 2 -o /dev/null "http://127.0.0.1:$(HOST_PORT)/" 2>/dev/null; then ready=1; break; fi; \
+	          elif curl -fsS --max-time 2 http://127.0.0.1:3000/api/v1/version >/dev/null 2>&1; then ready=1; break; fi; \
+	          sleep 1; \
+	        done; \
+	      fi; \
+	      if [[ "$$ready" != 1 ]]; then stale=1; fi; \
+	    fi; \
+	  fi; \
+	done; \
+	if [[ "$$stale" == 1 ]]; then \
+	  echo 'Detected stale Podman state; archiving logs and recreating the pod/containers while preserving .dev data.'; \
+	  mkdir -p .dev/recovery-logs; chmod 700 .dev/recovery-logs; \
+	  for container in "$(CONTAINER_NAME)" "$(FORGEJO_CONTAINER_NAME)"; do \
+	    if podman container exists "$$container"; then \
+	      log=".dev/recovery-logs/$${container}-$$(date +%Y%m%dT%H%M%S).log"; \
+	      if podman logs --timestamps "$$container" > "$$log" 2>&1; then chmod 600 "$$log"; echo "Saved $$container logs to $$log"; \
+	      else chmod 600 "$$log"; echo "Warning: could not fully capture logs for $$container; see $$log" >&2; fi; \
+	    fi; \
+	  done; \
+	  $(MAKE) --no-print-directory stop; \
+	fi
+
+# Read-only diagnostics: inspect status, test OCI exec, and probe the published HTTP endpoints.
+doctor:
+	@set +e; problems=0; \
+	if podman pod exists "$(POD_NAME)"; then \
+	  pod_status="$$(podman pod inspect --format '{{.State}}' "$(POD_NAME)" 2>/dev/null)"; \
+	  infra_id="$$(podman pod inspect --format '{{.InfraContainerID}}' "$(POD_NAME)" 2>/dev/null)"; \
+	  infra_pid="$$(podman inspect --format '{{.State.Pid}}' "$$infra_id" 2>/dev/null)"; \
+	  printf 'Pod %s: %s (infra PID %s: ' '$(POD_NAME)' "$$pod_status" "$$infra_pid"; \
+	  if [[ -n "$$infra_pid" && -d "/proc/$$infra_pid" ]]; then echo 'present)'; else echo 'missing)'; problems=$$((problems + 1)); fi; \
+	else echo 'Pod $(POD_NAME): missing'; problems=$$((problems + 1)); fi; \
+	check_container() { \
+	  name="$$1"; url="$$2"; \
+	  if ! podman container exists "$$name"; then echo "Container $$name: missing"; problems=$$((problems + 1)); return; fi; \
+	  state="$$(podman inspect --format '{{.State.Status}}' "$$name" 2>/dev/null)"; \
+	  pid="$$(podman inspect --format '{{.State.Pid}}' "$$name" 2>/dev/null)"; \
+	  printf 'Container %s: state=%s PID=%s\n' "$$name" "$$state" "$$pid"; \
+	  if [[ "$$state" != running ]]; then echo '  OCI exec: not running'; problems=$$((problems + 1)); return; fi; \
+	  if [[ -n "$$pid" && ! -d "/proc/$$pid" ]]; then echo '  recorded PID: missing'; problems=$$((problems + 1)); fi; \
+	  if podman exec "$$name" true >/dev/null 2>&1; then echo '  OCI exec: OK'; else echo '  OCI exec: FAILED (stale/unusable container record)'; problems=$$((problems + 1)); fi; \
+	  if curl -sS --max-time 3 -o /dev/null "$$url" 2>/dev/null; then echo "  HTTP probe $$url: reachable"; else echo "  HTTP probe $$url: unreachable"; problems=$$((problems + 1)); fi; \
+	}; \
+	check_container "$(FORGEJO_CONTAINER_NAME)" http://127.0.0.1:3000/api/v1/version; \
+	check_container "$(CONTAINER_NAME)" "http://127.0.0.1:$(HOST_PORT)/"; \
+	if [[ "$$problems" -gt 0 ]]; then echo "Doctor found $$problems issue(s); re-run make dev to archive logs and recover stale containers automatically." >&2; exit 1; fi
 
 logs:
 	@podman logs --follow "$(CONTAINER_NAME)"
