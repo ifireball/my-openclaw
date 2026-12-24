@@ -6,6 +6,7 @@ Repo-local OpenClaw plugin/extension development with rootless Podman. The check
 
 - Rootless Podman
 - GNU Make
+- mise (pinned Go/Python toolchain and Forgejo MCP binary)
 - OpenSSL (used once to generate local credentials)
 
 The runtime uses the pinned official images `ghcr.io/openclaw/openclaw:2026.12.5` and `codeberg.org/forgejo/forgejo:17.0.4-rootless`. `OPENCLAW_VERSION` and `FORGEJO_VERSION` in the `Makefile` are the image pins; keep the OpenClaw version aligned with the pin in `mise.toml` when upgrading.
@@ -16,20 +17,24 @@ The runtime uses the pinned official images `ghcr.io/openclaw/openclaw:2026.12.5
 make dev
 ```
 
-`make dev` ensures both services are running and leaves any already-running service alone. You can start either service independently with `make dev-openclaw` or `make dev-forgejo`; each target keeps the other service running or stopped as it was.
+`make dev` starts Forgejo first, idempotently ensures its `openclaw` service account and PAT, then starts the Gateway with the Forgejo MCP server configured. Existing services are left running when their configuration is already current. You can still start either service independently with `make dev-openclaw` or `make dev-forgejo`; a fresh Forgejo MCP bootstrap is performed by `make dev`.
 
 - OpenClaw Control UI: <http://127.0.0.1:18789/>. The gateway token is printed by `make dev-openclaw` and stored in ignored `.dev/dev.env`.
 - Forgejo UI/API: <http://127.0.0.1:3000/>. Log in as `forgejo-admin`; its generated password is printed by `make dev-forgejo` and stored in ignored `.dev/forgejo.env`.
+- Forgejo MCP: exposed to OpenClaw over stdio; the Gateway starts the pinned `forgejo-mcp` process inside its own container and connects to Forgejo at `http://127.0.0.1:3000`.
 
 After changing `.dev/dev.env`, restart OpenClaw with `make stop-openclaw && make dev-openclaw`. If you change the Forgejo env file or image version, use `make stop-forgejo && make dev-forgejo`. To change the OpenClaw host port, remove the pod first with `make stop`, then run `make dev HOST_PORT=18790`; state and credentials remain in `.dev/`.
 
 Both services run in a rootless Podman pod that shares their network namespace. The host ports are published only on `127.0.0.1`; inside either container, Forgejo is at `http://127.0.0.1:3000/` and the gateway is at `http://127.0.0.1:18789/`. Forgejo clone links therefore work from both the host and gateway container. Forgejo uses SQLite, allows no public sign-ups, disables SSH, and starts with no sample repositories. It is intended for local integration tests, not durable repository hosting. No webhook is configured; a future plugin can provide a receiver endpoint for manually configured Forgejo callbacks.
+
+`make dev` creates or reuses the Forgejo `openclaw` account, makes it an instance administrator, and provisions a non-expiring PAT with all API scopes under the stable name `openclaw-mcp`. The token is kept in ignored `.dev/forgejo-mcp.env` (mode `600`) and passed only to the Gateway container. The MCP server is a stdio child of the Gateway, so no separate MCP container is needed. Use `make mcp-check` to probe the connection. The service account is deliberately high-privilege for this disposable local integration environment; do not reuse it for production.
 
 Useful commands:
 
 ```sh
 make status                 # OpenClaw health
 make status-forgejo         # Forgejo container status
+make mcp-check              # Probe Forgejo MCP tool discovery/connectivity
 make logs                   # Follow OpenClaw logs
 make logs-forgejo           # Follow Forgejo logs
 make cli ARGS='plugins list'
@@ -59,11 +64,11 @@ make reload ID=hello-tools
 
 Review a plugin before enabling it. If it requests capabilities, OpenClaw may require explicit acceptance. You can inspect and accept those with `make cli ARGS='plugins inspect hello-tools'` and `make cli ARGS='plugins enable --accept-capabilities hello-tools'`.
 
-All configuration changes are made in the committed `config/openclaw.json`. Review and commit intentional changes. `make reset` removes both services' ignored state after confirmation; use `make reset-openclaw` or `make reset-forgejo` to reset just one service. All reset targets preserve `.dev/dev.env` and `.dev/forgejo.env`, including the local gateway token and Forgejo admin password.
+All configuration changes are made in the committed `config/openclaw.json`. Review and commit intentional changes. `make reset` removes both services' ignored state after confirmation; use `make reset-openclaw` or `make reset-forgejo` to reset just one service. All reset targets preserve `config/openclaw.json`, `.dev/dev.env`, and `.dev/forgejo.env`, including the model selection, local gateway token, and Forgejo admin password. Resets do remove OpenClaw runtime state under `.dev/state` and `.dev/home`, including sessions and saved provider sign-ins; reauthenticate `openai:manual` after a reset if its credential was stored there. A Forgejo reset also removes `.dev/forgejo-mcp.env` so the next `make dev` creates a fresh service account/PAT; an OpenClaw-only reset preserves that PAT.
 
 ## Isolation notes
 
 - `OPENCLAW_CONFIG_PATH`, `OPENCLAW_STATE_DIR`, `OPENCLAW_WORKSPACE_DIR`, and `HOME` are set explicitly inside the container; OpenClaw does not use the host's `~/.openclaw`.
 - Only `config/`, `workspace/`, and `.dev/` are mounted into the OpenClaw container. The Podman pod maps the current host user to container UID/GID 1000, shared by both rootless service images. Shared SELinux labels allow short-lived build/CLI containers to use the same mounts while the gateway is running.
-- Do not put secrets in `config/openclaw.json` or commit `.dev/dev.env`. The gateway token is generated locally on first initialization. OpenClaw's `config/openclaw.json.bak*` recovery copies are ignored; review and commit intentional changes to `config/openclaw.json` itself.
+- Do not put secrets in `config/openclaw.json` or commit files under `.dev/`. The gateway token is generated locally on first initialization. The Forgejo MCP PAT is passed to the Gateway from `.dev/forgejo-mcp.env`; this local agent has broad access to that credential. OpenClaw's `config/openclaw.json.bak*` recovery copies are ignored; review and commit intentional changes to `config/openclaw.json` itself.
 - Rootless containers are not a complete security boundary for code that can read/write mounted workspace and state or access the network. Use test credentials and avoid mounting unrelated host files. Forgejo data is disposable and stored under ignored `.dev/forgejo/`.

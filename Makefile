@@ -5,6 +5,7 @@ OPENCLAW_VERSION ?= 2026.12.5
 OPENCLAW_IMAGE ?= ghcr.io/openclaw/openclaw:$(OPENCLAW_VERSION)
 FORGEJO_VERSION ?= 17.0.4-rootless
 FORGEJO_IMAGE ?= codeberg.org/forgejo/forgejo:$(FORGEJO_VERSION)
+FORGEJO_MCP_BINARY = $(CURDIR)/.dev/bin/forgejo-mcp
 CONTAINER_NAME ?= openclaw-plugin-dev
 FORGEJO_CONTAINER_NAME ?= forgejo-plugin-dev
 POD_NAME ?= openclaw-plugin-dev
@@ -31,18 +32,19 @@ PODMAN_ENV = \
 	-e OPENCLAW_VERSION=$(OPENCLAW_VERSION) \
 	-e OPENCLAW_GATEWAY_ORIGIN=http://127.0.0.1:$(HOST_PORT) \
 	-e OPENCLAW_GATEWAY_ORIGIN_LOCALHOST=http://localhost:$(HOST_PORT)
+PODMAN_GATEWAY_ENV = $(PODMAN_ENV) --env-file "$(CURDIR)/.dev/forgejo-mcp.env"
 # Map the host user to UID/GID 1000 in the shared pod so both rootless images
 # can write their repo-local bind mounts without changing host ownership.
 PODMAN_USER = --user 1000:1000
 PODMAN_USERNS = --userns=keep-id:uid=1000,gid=1000
 PODMAN_CLI_USER = $(PODMAN_USERNS) $(PODMAN_USER)
 
-.PHONY: help init image forgejo-image ensure-pod pod-ready dev dev-openclaw dev-forgejo stop stop-openclaw stop-forgejo logs logs-forgejo status status-forgejo cli shell plugin-new plugin-deps plugin-check enable reload reset reset-openclaw reset-forgejo
+.PHONY: help init image forgejo-image forgejo-mcp-install forgejo-mcp-bootstrap ensure-pod pod-ready dev dev-openclaw dev-forgejo stop stop-openclaw stop-forgejo logs logs-forgejo status status-forgejo mcp-check cli shell plugin-new plugin-deps plugin-check enable reload reset reset-openclaw reset-forgejo
 
 help:
 	@printf '%s\n' \
 	  'make init                         Create repo-local runtime dirs and credentials' \
-	  'make dev                          Ensure both OpenClaw and Forgejo are running' \
+	  'make dev                          Ensure Forgejo, its OpenClaw account/PAT, and OpenClaw are ready' \
 	  'make dev-openclaw                 Ensure only the OpenClaw gateway is running' \
 	  'make dev-forgejo                  Ensure only Forgejo is running' \
 	  'make logs                         Follow OpenClaw logs (Ctrl-C to stop following)' \
@@ -52,6 +54,7 @@ help:
 	  'make stop-forgejo                 Stop/remove only the Forgejo container' \
 	  'make status                       Show OpenClaw health' \
 	  'make status-forgejo               Show Forgejo container status' \
+	  'make mcp-check                    Probe the Forgejo MCP connection' \
 	  'make cli ARGS="plugins list"       Run an OpenClaw CLI command in the container' \
 	  'make shell                        Open a shell in the running container' \
 	  'make plugin-new ID=my-plugin      Scaffold under workspace/.openclaw/extensions' \
@@ -74,7 +77,8 @@ init:
 	  printf 'FORGEJO_ADMIN_PASSWORD=%s\n' "$$(openssl rand -hex 24)" > .dev/forgejo.env; \
 	  echo 'Created .dev/forgejo.env with a private Forgejo admin password.'; \
 	fi
-	@chmod 600 .dev/dev.env .dev/forgejo.env
+	@if [[ ! -f .dev/forgejo-mcp.env ]]; then printf 'FORGEJOMCP_TOKEN=\n' > .dev/forgejo-mcp.env; fi
+	@chmod 600 .dev/dev.env .dev/forgejo.env .dev/forgejo-mcp.env
 
 image:
 	@if ! podman image exists "$(OPENCLAW_IMAGE)"; then podman pull "$(OPENCLAW_IMAGE)"; fi
@@ -99,16 +103,20 @@ pod-ready: ensure-pod
 	  podman start "$$infra_id" >/dev/null; \
 	fi
 
-# Idempotently ensure both independent services; running containers are left alone.
+# Bootstrap Forgejo first so the Gateway receives a valid MCP credential at creation.
 dev: init image forgejo-image
-	@$(MAKE) --no-print-directory dev-openclaw
 	@$(MAKE) --no-print-directory dev-forgejo
+	@set -e; bootstrap_status="$$($(MAKE) --no-print-directory forgejo-mcp-bootstrap)"; \
+	  if [[ "$$bootstrap_status" == changed ]] && podman container exists "$(CONTAINER_NAME)"; then \
+	    $(MAKE) --no-print-directory stop-openclaw; \
+	  fi
+	@$(MAKE) --no-print-directory dev-openclaw
 
-dev-openclaw: init image pod-ready
+dev-openclaw: init image pod-ready forgejo-mcp-install
 	@if ! podman container exists "$(CONTAINER_NAME)"; then \
 	  podman run --detach --pod "$(POD_NAME)" --name "$(CONTAINER_NAME)" \
 	    $(PODMAN_USER) \
-	    $(PODMAN_VOLUMES) $(PODMAN_ENV) \
+	    $(PODMAN_VOLUMES) $(PODMAN_GATEWAY_ENV) \
 	    "$(OPENCLAW_IMAGE)" openclaw gateway run --bind lan --port 18789; \
 	elif [[ "$$(podman container inspect --format '{{.State.Running}}' "$(CONTAINER_NAME)")" != true ]]; then \
 	  podman start "$(CONTAINER_NAME)"; \
@@ -135,16 +143,17 @@ dev-forgejo: init forgejo-image pod-ready
 	elif [[ "$$(podman container inspect --format '{{.State.Running}}' "$(FORGEJO_CONTAINER_NAME)")" != true ]]; then \
 	  podman start "$(FORGEJO_CONTAINER_NAME)"; \
 	else echo 'Forgejo is already running.'; fi
-	@if [[ ! -f .dev/forgejo/.admin-created ]]; then \
-	  echo 'Waiting for Forgejo before creating its local admin account...'; \
-	  for attempt in {1..30}; do \
-	    if podman exec "$(FORGEJO_CONTAINER_NAME)" forgejo admin user create --username forgejo-admin --password "$$(awk -F= '$$1 == "FORGEJO_ADMIN_PASSWORD" { print $$2 }' .dev/forgejo.env)" --email forgejo-admin@localhost --admin --must-change-password=false >/dev/null 2>&1; then \
-	      touch .dev/forgejo/.admin-created; break; \
-	    fi; \
-	    [[ "$$attempt" -lt 30 ]] || { echo 'Could not create the Forgejo admin account; :/:inspect `make logs-forgejo`.' >&2; exit 1; }; \
-	    sleep 1; \
-	  done; \
-	fi
+	@echo 'Ensuring the local Forgejo admin account exists...'; \
+	for attempt in {1..30}; do \
+	  if podman exec "$(FORGEJO_CONTAINER_NAME)" forgejo admin user list 2>/dev/null | awk 'NR > 1 && $$2 == "forgejo-admin" { found = 1 } END { exit !found }'; then \
+	    touch .dev/forgejo/.admin-created; break; \
+	  fi; \
+	  if podman exec "$(FORGEJO_CONTAINER_NAME)" forgejo admin user create --username forgejo-admin --password "$$(awk -F= '$$1 == "FORGEJO_ADMIN_PASSWORD" { print $$2 }' .dev/forgejo.env)" --email forgejo-admin@localhost --admin --must-change-password=false >/dev/null 2>&1; then \
+	    touch .dev/forgejo/.admin-created; break; \
+	  fi; \
+	  [[ "$$attempt" -lt 30 ]] || { echo 'Could not create the Forgejo admin account; :/:inspect `make logs-forgejo`.' >&2; exit 1; }; \
+	  sleep 1; \
+	done
 	@printf 'Forgejo:     http://127.0.0.1:3000/\n'
 	@printf 'Admin user:  forgejo-admin\nPassword:    %s\n' "$$(awk -F= '$$1 == "FORGEJO_ADMIN_PASSWORD" { print $$2 }' .dev/forgejo.env)"
 
@@ -168,6 +177,22 @@ status:
 
 status-forgejo:
 	@podman inspect --format 'Forgejo: {{.State.Status}}' "$(FORGEJO_CONTAINER_NAME)"
+
+forgejo-mcp-install: init
+	@mise install go:github.com/raohwork/forgejo-mcp
+	@mkdir -p .dev/bin
+	@rm -f "$(FORGEJO_MCP_BINARY)"
+	@cp "$$(mise which forgejo-mcp)" "$(FORGEJO_MCP_BINARY)"
+	@chmod 755 "$(FORGEJO_MCP_BINARY)"
+	@echo 'Forgejo MCP binary ready: $(FORGEJO_MCP_BINARY)'
+
+forgejo-mcp-bootstrap: init
+	@mise -q install python
+	@mise exec -- python scripts/ensure-forgejo-openclaw.py
+
+mcp-check:
+	@podman exec "$(CONTAINER_NAME)" openclaw mcp status
+	@OPENCLAW_CONTAINER_NAME="$(CONTAINER_NAME)" mise exec -- python scripts/probe-forgejo-mcp.py
 
 cli:
 	@test -n "$(ARGS)" || { echo 'Usage: make cli ARGS="plugins list"' >&2; exit 2; }
@@ -221,8 +246,11 @@ reset:
 	  [[ "$$answer" == [yY] ]] || { echo 'Cancelled.'; exit 1; }
 	@$(MAKE) stop
 	@rm -rf .dev/state .dev/home .dev/npm-cache .dev/forgejo
+	@rm -f .dev/forgejo-mcp.env
 	@mkdir -p .dev/state .dev/home .dev/npm-cache .dev/forgejo
+	@printf 'FORGEJOMCP_TOKEN=\n' > .dev/forgejo-mcp.env
 	@chmod 700 .dev/state .dev/home .dev/npm-cache .dev/forgejo
+	@chmod 600 .dev/forgejo-mcp.env
 	@echo 'Both services reset. .dev/dev.env and .dev/forgejo.env credentials were kept.'
 
 reset-openclaw:
@@ -239,6 +267,9 @@ reset-forgejo:
 	  [[ "$$answer" == [yY] ]] || { echo 'Cancelled.'; exit 1; }
 	@$(MAKE) stop-forgejo
 	@rm -rf .dev/forgejo
+	@rm -f .dev/forgejo-mcp.env
 	@mkdir -p .dev/forgejo
+	@printf 'FORGEJOMCP_TOKEN=\n' > .dev/forgejo-mcp.env
 	@chmod 700 .dev/forgejo
+	@chmod 600 .dev/forgejo-mcp.env
 	@echo 'Forgejo reset. .dev/forgejo.env credentials were kept.'

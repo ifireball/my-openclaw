@@ -53,6 +53,20 @@
     },
     "lastTouchedVersion": "2026.12.5"
   },
+  "mcp": {
+    "servers": {
+      "forgejo": {
+        "command": "/work/.dev/bin/forgejo-mcp",
+        "args": [
+          "stdio"
+        ],
+        "env": {
+          "FORGEJOMCP_SERVER": "http://127.0.0.1:3000",
+          "FORGEJOMCP_TOKEN": "${FORGEJOMCP_TOKEN}"
+        }
+      }
+    }
+  },
   "tools": {
     "profile": "full"
   },

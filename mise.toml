@@ -1,5 +1,7 @@
 [tools]
 go = "1.27.5"
+python = "3.14.6"
 "go:gitea.dev/tea" = "0.16.0"
+"go:github.com/raohwork/forgejo-mcp" = "0.0.7"
 node = "26.14.0"
 "npm:openclaw" = "2026.12.5"
